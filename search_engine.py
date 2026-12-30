@@ -12,24 +12,28 @@ class VideoSearchEngine:
         self.chunks: List[TranscriptChunk] = []
         self.index = None
         self.dimension = None
+        # Chunks actually added to the index, in index order. self.chunks can
+        # hold chunks without an embedding, so its positions do not line up
+        # with FAISS results.
+        self.indexed_chunks: List[TranscriptChunk] = []
         
     def add_chunks(self, chunks: List[TranscriptChunk]):
         """Add transcript chunks to the search index."""
         self.chunks.extend(chunks)
-        
+
+        valid_chunks = [chunk for chunk in chunks if chunk.embedding is not None]
+        if not valid_chunks:
+            return
+
         # Initialize FAISS index if not already done
-        if self.index is None and chunks:
-            valid_chunks = [chunk for chunk in chunks if chunk.embedding is not None]
-            if valid_chunks:
-                self.dimension = valid_chunks[0].embedding.shape[0]  # type: ignore
-                self.index = faiss.IndexFlatIP(self.dimension)  # Inner product for cosine similarity
-            
+        if self.index is None:
+            self.dimension = valid_chunks[0].embedding.shape[0]  # type: ignore
+            self.index = faiss.IndexFlatIP(self.dimension)  # Inner product for cosine similarity
+
         # Add embeddings to FAISS index
-        if chunks:
-            valid_chunks = [chunk for chunk in chunks if chunk.embedding is not None]
-            if valid_chunks:
-                embeddings = np.array([chunk.embedding for chunk in valid_chunks])  # type: ignore
-                self.index.add(embeddings.astype('float32'))  # type: ignore
+        embeddings = np.array([chunk.embedding for chunk in valid_chunks])  # type: ignore
+        self.index.add(embeddings.astype('float32'))  # type: ignore
+        self.indexed_chunks.extend(valid_chunks)
     
     def search(self, query: str, top_k: int = 5) -> List[Dict]:
         """Search for the most similar video chunks to the given query."""
@@ -45,7 +49,9 @@ class VideoSearchEngine:
         # Return results with metadata
         results = []
         for score, idx in zip(scores[0], indices[0]):
-            chunk = self.chunks[idx]
+            if idx < 0:  # FAISS pads with -1 when there are fewer than top_k matches
+                continue
+            chunk = self.indexed_chunks[idx]
             results.append({
                 'video_id': chunk.video_id,
                 'start_time': chunk.start_time,
@@ -86,26 +92,31 @@ class VideoSearchEngine:
     
     def search_by_video(self, video_id: str, query: str, top_k: int = 3) -> List[Dict]:
         """Search within a specific video only."""
-        video_chunks = [chunk for chunk in self.chunks if chunk.video_id == video_id]
-        
-        if not video_chunks:
+        valid_chunks = [
+            chunk
+            for chunk in self.chunks
+            if chunk.video_id == video_id and chunk.embedding is not None
+        ]
+
+        if not valid_chunks:
             return []
-        
+
         # Create temporary index for this video
-        temp_index = faiss.IndexFlatIP(self.dimension)
-        valid_chunks = [chunk for chunk in video_chunks if chunk.embedding is not None]
-        if valid_chunks:
-            embeddings = np.array([chunk.embedding for chunk in valid_chunks])  # type: ignore
-            temp_index.add(embeddings.astype('float32'))  # type: ignore
-        
+        dimension = valid_chunks[0].embedding.shape[0]  # type: ignore
+        temp_index = faiss.IndexFlatIP(dimension)
+        embeddings = np.array([chunk.embedding for chunk in valid_chunks])  # type: ignore
+        temp_index.add(embeddings.astype('float32'))  # type: ignore
+
         # Search
         query_embedding = self.embedding_model.encode([query])
         scores, indices = temp_index.search(query_embedding.astype('float32'), top_k)  # type: ignore
-        
+
         # Return results
         results = []
         for score, idx in zip(scores[0], indices[0]):
-            chunk = video_chunks[idx]
+            if idx < 0:  # FAISS pads with -1 when there are fewer than top_k matches
+                continue
+            chunk = valid_chunks[idx]
             results.append({
                 'video_id': chunk.video_id,
                 'start_time': chunk.start_time,
